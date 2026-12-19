@@ -7,7 +7,7 @@ This fork extends [Zara Zhang's original project](https://github.com/zarazhangru
 ## Local changes
 
 - Native YouTube captions/transcript reading without a Supadata key. Adapted from Defuddle 0.19.4, it supports old/new transcript panels, JSON3/XML captions and fresh caption URLs from YouTube's player API. It may open the built-in transcript panel as a fallback.
-- Supadata is optional. Select native only, native with Supadata fallback, or Supadata only. Fallback requests consume credits only when explicitly enabled.
+- If YouTube does not return readable captions, Digest automatically checks Supadata for existing captions when a key is saved. The side panel shows the source, cache hits and which step failed. Paid audio transcription requires separate confirmation.
 - Local Codex (default for new installations, ChatGPT subscription login), OpenRouter, 302.ai and DeepSeek; exact model ID is editable. Existing provider selections are retained. Provider keys are separated so switching cannot send a previous provider's key to another service.
 - Original transcripts can be read without an AI key. Translation, chapters, explanation and note cleanup use the selected provider: existing Codex subscription login or an API key and balance.
 - The original side panel, timestamp jumps, bilingual alignment, search and local cache remain.
@@ -49,7 +49,13 @@ Open the extension's Settings. Select local Codex to use an existing ChatGPT sub
 
 API endpoints: OpenRouter `https://openrouter.ai/api/v1/chat/completions`; 302.ai `https://api.302.ai/v1/chat/completions`; DeepSeek `https://api.deepseek.com/chat/completions`. Local Codex uses Native Messaging and its own subscription login. Arbitrary custom API origins are not enabled. If your system proxy uses Fake-IP DNS, explicitly rerun the host installer with `--allow-fake-ip-dns`; `--no-allow-fake-ip-dns` disables it. This permits only the benchmark range for the fixed HTTPS download hosts, not arbitrary private addresses.
 
-Select **YouTube page** for subtitles. This is the default and never sends requests to Supadata. If you choose a Supadata mode, enter a separate Supadata key. Supadata requests force `mode=native` and never purchase generated transcripts. Inspect each provider's current pricing in its dashboard.
+### YouTube captions and costs
+
+To upgrade an unpacked copy, update the original folder, click **Reload** on the existing extension card in `chrome://extensions`, then refresh YouTube. Keep the same Chrome profile and installation to retain settings and notes.
+
+1. **YouTube first.** Version 1.7.0 uses this default for new installs and upgrades from the old YouTube-only setting. If direct reading fails and a Supadata key is saved, Digest checks for existing captions using `mode=native`. Each lookup can cost 1 credit, even when no captions are available (HTTP 206). Direct reading works without a key.
+2. **Check the side panel.** It distinguishes missing captions from unreadable tracks, a missing or rejected key, and limits on requests or credits. To disable fallback, select YouTube only again in Settings and save. An existing Supadata-only selection is preserved.
+3. **Decide on paid transcription.** Only when Supadata reports no captions does Digest offer audio transcription. Review the video, duration and estimated credits before confirming. The estimate rounds up to whole minutes at 2 credits per minute. [Supadata pricing](https://docs.supadata.ai/get-transcript#pricing) determines the actual charge. One confirmation authorizes one `mode=generate` request for that video. Digest can resume a saved job without resubmitting it. If submission is uncertain, check Supadata usage before trying again.
 
 ### Local speaker view
 
@@ -67,7 +73,7 @@ The default Reviewed mode adapts baoyu-translate: neighboring subtitle context a
 
 ## Limits and validation
 
-Chrome 116+, standard public `youtube.com/watch` pages with captions. Native reads run in the current YouTube page with same-origin requests; no extra proxy permissions, Defuddle service or cloud key is required. YouTube page structures and caption endpoints can change; direct extraction is best-effort. If it fails, refresh the video and retry, or select Supadata fallback. YouTube videos without captions still require separate speech transcription; this release adds local full-audio transcription only for supported public Xiaoyuzhou episodes. Shorts, live and restricted videos are not verified.
+Use Chrome 116+ and standard public `youtube.com/watch` pages. Direct reads use YouTube's own page and endpoints without extra proxy permissions, a Defuddle service or a cloud key. YouTube can change these interfaces. Replay captions may take time to appear after a livestream ends. Try again later to avoid paying for audio transcription. Shorts, active livestreams and restricted videos are unverified.
 
 Run `npm test`, `npm run check`, `npm run package`. A passing test suite validates local logic, not your real API credentials or every YouTube video. Verify caption reading, time jumps and bilingual translation on a real video after installing.
 

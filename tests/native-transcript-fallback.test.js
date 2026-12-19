@@ -189,6 +189,11 @@ test("the original signed caption URL is parsed before adding fmt=json3", async 
   assert.equal(result.transcript[0].start, 1.25);
   assert.equal(result.transcript[0].duration, 2.2);
   assert.equal(result.transcriptTextTimestamped, "[0:01] Hello world");
+  assert.equal(result.nativeDetails.pageTracks, 1);
+  assert.equal(result.nativeDetails.attempts, 1);
+  assert.equal(result.nativeDetails.players, 0);
+  assert.equal(result.nativeDetails.panel, "skipped");
+  assert.doesNotMatch(JSON.stringify(result.nativeDetails), /original-token|Hello|https:|visitorData/);
   assertNoCredentialsPassed(calls);
 });
 
@@ -212,6 +217,11 @@ test("an empty 200 caption body retries json3 and then requests the IOS player",
   assert.equal(result.success, true);
   assert.equal(result.source, "youtube-player-captions");
   assert.equal(result.transcriptText, "Recovered caption");
+  assert.deepEqual({ ...result.nativeDetails }, {
+    pageAvailable: true, pageTracks: 1, tracks: 1, attempts: 3, empty: 2, httpStatus: 0,
+    players: 1, playerResponses: 1, playerTracks: 1, playerHttpStatus: 0,
+    panel: "skipped", live: false, duration: 0,
+  });
   assert.equal(calls.length, 4);
   assert.equal(calls[0].url, baseUrl);
   const alternateUrl = new URL(baseUrl);
@@ -419,6 +429,7 @@ test("the expanded modern transcript is read beside YouTube's hidden empty legac
   assert.equal(result.success, true);
   assert.equal(result.source, "youtube-transcript");
   assert.equal(result.transcriptText, "Current video's opening Current video's next line");
+  assert.equal(result.nativeDetails.panel, "ready");
   assert.equal(result.transcript[0].duration, 8);
   assert.equal(sandbox.waitCalls, 1, "The modern panel still requires two matching snapshots");
   assert.equal(legacy.rowReads, 0, "The hidden legacy panel is not a transcript source");
@@ -491,6 +502,9 @@ test("a navigation before extraction prevents all native requests", async () => 
   assert.equal(result.success, false);
   assert.equal(result.error, "VIDEO_CHANGED");
   assert.equal(calls.length, 0);
+  assert.equal(result.nativeDetails.pageAvailable, false);
+  assert.equal(result.nativeDetails.players, 0);
+  assert.equal(result.nativeDetails.attempts, 0);
 });
 
 test("an active transcript spinner prevents a partial DOM result from replacing complete captions", async () => {
@@ -535,6 +549,7 @@ test("visible spinners still block DOM, including a visible spinner after a hidd
       assert.equal(result.error, "NATIVE_TRANSCRIPT_UNAVAILABLE");
       assert.equal(calls.length, 3);
       assert.equal(sandbox.waitCalls, 20, "A visible loading indicator must never produce a stable transcript result");
+      assert.equal(result.nativeDetails.panel, "loading");
     });
   }
 });
@@ -697,6 +712,65 @@ test("navigation while waiting for YouTube's transcript panel invalidates extrac
   const result = await read(VIDEO_ID);
   assert.equal(result.error, "VIDEO_CHANGED");
   assert.notEqual(sandbox.location.href, `${ORIGIN}/watch?v=${VIDEO_ID}`);
+});
+
+test("a replay without tracks is distinct from a live stream or unreadable caption responses", async () => {
+  const replay = playerData();
+  Object.assign(replay.videoDetails, { isLiveContent: true, lengthSeconds: "8130" });
+  replay.microformat = { playerMicroformatRenderer: { liveBroadcastDetails: { endTimestamp: "2026-12-19T02:41:00Z" } } };
+  const { read, sandbox } = fixture({ playerResponse: replay });
+  mountTranscriptPanels(sandbox, []);
+  const result = await read(VIDEO_ID);
+  assert.equal(result.success, false);
+  assert.deepEqual({ ...result.nativeDetails }, {
+    pageAvailable: true, pageTracks: 0, tracks: 0, attempts: 0, empty: 0, httpStatus: 0,
+    players: 3, playerResponses: 3, playerTracks: 0, playerHttpStatus: 0,
+    panel: "missing", live: false, duration: 8130,
+  });
+});
+
+test("caption HTTP failures, successful empty bodies and failed player requests are separate", async () => {
+  const { read } = fixture({
+    tracks: [{ baseUrl: timedtext("private-signature"), languageCode: "en" }],
+    fetchImpl: async (call) => {
+      const url = new URL(call.url);
+      if (url.pathname === "/youtubei/v1/player") return { ok: false, status: 429 };
+      return url.searchParams.has("fmt") ? { ok: false, status: 403 } : textResponse("  ");
+    },
+  });
+  const result = await read(VIDEO_ID);
+  assert.equal(result.success, false);
+  assert.deepEqual({ ...result.nativeDetails }, {
+    pageAvailable: true, pageTracks: 1, tracks: 1, attempts: 2, empty: 1, httpStatus: 403,
+    players: 3, playerResponses: 0, playerTracks: 0, playerHttpStatus: 429,
+    panel: "empty", live: false, duration: 0,
+  });
+  assert.doesNotMatch(JSON.stringify(result), /private-signature|visitorData|PAGE_API_KEY|https:/);
+});
+
+test("stale player metadata cannot affect the current video's duration or live status", async () => {
+  const stale = playerData("another_id");
+  Object.assign(stale.videoDetails, { isLive: true, lengthSeconds: "42" });
+  const current = playerData();
+  current.videoDetails.lengthSeconds = "8130";
+  const { read } = fixture({
+    playerResponse: stale,
+    fetchImpl: async (call) => jsonResponse(playerRequest(call).context.client.clientName === "WEB" ? current : stale),
+  });
+  const { nativeDetails } = await read(VIDEO_ID);
+  assert.equal(nativeDetails.pageAvailable, false);
+  assert.equal(nativeDetails.playerResponses, 1);
+  assert.equal(nativeDetails.duration, 8130);
+  assert.equal(nativeDetails.live, false);
+});
+
+test("detect an ongoing live stream even when it has no known duration", async () => {
+  const live = playerData();
+  live.microformat = { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: true } } };
+  const { read } = fixture({ playerResponse: live });
+  const { nativeDetails } = await read(VIDEO_ID);
+  assert.equal(nativeDetails.live, true);
+  assert.equal(nativeDetails.duration, 0);
 });
 
 // XML parsing is checked in the real browser harness. This Node suite intentionally

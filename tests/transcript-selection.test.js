@@ -94,7 +94,7 @@ test("the transcript view restores without resuming automatic scrolling", () => 
   );
   assert.match(
     source,
-    /pendingTranscriptViewState = await loadTranscriptViewState\(videoId\)/,
+    /const viewState = await loadTranscriptViewState\(videoId\);\s+if \(run !== captionRun\) return;\s+pendingTranscriptViewState = viewState;/,
   );
   assert.match(
     source,
@@ -128,7 +128,7 @@ test("the first non-YouTube navigation is checked again after commit", () => {
 test("the panel never borrows a background YouTube tab", () => {
   assert.match(
     source,
-    /const tabs = await chrome\.tabs\.query\(\{\s*active: true,\s*lastFocusedWindow: true,\s*\}\);/,
+    /const tabs = await chrome\.tabs\.query\(\{\s*active: true,\s*\.\.\.\(panelWindowId === null \? \{ lastFocusedWindow: true \} : \{ windowId: panelWindowId \}\),\s*\}\);/,
   );
   assert.match(
     source,

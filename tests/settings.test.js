@@ -2,12 +2,34 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const settings = require("../settings.js");
 
-test("new profiles default to subscription Codex and native captions without keys", () => {
+test("new profiles try YouTube first with optional Supadata fallback", () => {
   const value = settings.normalize();
   assert.equal(value.provider, "codex");
-  assert.equal(value.transcriptProvider, "native");
+  assert.equal(value.transcriptProvider, "native-fallback");
+  assert.equal(value.transcriptPolicyVersion, 2);
   assert.equal(value.aiApiKey, "");
   assert.equal(value.supadataApiKey, "");
+});
+
+test("legacy caption choices migrate without touching model settings or keys", () => {
+  const profile = {
+    provider: "openrouter", aiModel: "custom/model", aiApiKey: "model-key",
+    supadataApiKey: "caption-key", translationQuality: "quick",
+  };
+  for (const transcriptProvider of [undefined, "native", "native-fallback", "supadata"]) {
+    const value = settings.normalize({ ...profile, transcriptProvider });
+    assert.equal(value.transcriptProvider, transcriptProvider === "supadata" ? "supadata" : "native-fallback");
+    for (const [key, expected] of Object.entries(profile)) assert.equal(value[key], expected);
+    assert.deepEqual(settings.normalize(value), value);
+  }
+});
+
+test("saving YouTube only after the upgrade disables automatic lookup even with a key", () => {
+  const value = settings.normalize({
+    ...settings.DEFAULTS, transcriptProvider: "native", supadataApiKey: "caption-key",
+  });
+  assert.equal(value.transcriptProvider, "native");
+  assert.equal(settings.normalize(value).transcriptProvider, "native");
 });
 
 test("Codex never retains a provider API key and existing choices are not migrated", () => {

@@ -47,12 +47,12 @@
         <section class="card">
           <h2 data-i18n="transcriptProvider">Transcript provider</h2>
           <label for="transcriptProvider" data-i18n="transcriptModeLabel">Subtitle source</label>
-          <select id="transcriptProvider" name="transcriptProvider">
-            <option value="native" data-i18n="nativeOnly">YouTube page (no API key)</option>
-            <option value="native-fallback" data-i18n="nativeFallback">YouTube first, then Supadata (uses credits)</option>
+          <select id="transcriptProvider" name="transcriptProvider" aria-describedby="nativeHelp supadataHelp">
+            <option value="native-fallback" data-i18n="nativeFallback">YouTube first, then Supadata (default)</option>
+            <option value="native" data-i18n="nativeOnly">YouTube only (free)</option>
             <option value="supadata" data-i18n="supadataOnly">Supadata only (uses credits)</option>
           </select>
-          <p class="help" data-i18n="nativeHelp">Read the current video's native captions or transcript. May open YouTube's transcript panel. No speech transcription is performed.</p>
+          <p class="help" id="nativeHelp" data-i18n="nativeHelp">By default, Digest tries YouTube captions and the transcript panel first. If both fail, it uses your saved Supadata key to look up existing captions. Without a key, it stops after YouTube.</p>
           <label for="supadataApiKey" data-i18n="supadataApiKeyLabel"
             >Supadata API key</label
           >
@@ -65,8 +65,8 @@
             placeholder="Paste your Supadata key"
           />
           <p class="help">
-            <span data-i18n="supadataHelp"
-              >Used to fetch timestamped YouTube subtitles.</span
+            <span id="supadataHelp" data-i18n="supadataHelp"
+              >Each Supadata lookup may cost 1 credit even if no captions are found. Audio transcription costs about 2 credits per minute. Digest asks for confirmation for each video before starting it.</span
             >
             <a
               href="https://dash.supadata.ai/auth/sign-up"

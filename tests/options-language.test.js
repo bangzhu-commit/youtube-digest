@@ -82,6 +82,58 @@ test("language preference persists through extension-compatible storage", async 
   assert.equal(await options.readPreferredLanguage(storage), "zh-CN");
 });
 
+test("caption settings explain lookup charges and per-video transcription consent in both languages", () => {
+  assert.match(options.translate("en", "supadataHelp"), /1 credit even if no captions.*2 credits per minute.*confirmation for each video/);
+  assert.match(options.translate("zh-CN", "supadataHelp"), /1 积分.*没找到字幕.*2 积分\/分钟.*每个视频.*单独确认/);
+  assert.match(read("options.html"), /<select id="transcriptProvider"[^>]*>\s*<option value="native-fallback"/);
+});
+
+test("the settings form upgrades old choices, remembers opt-out, and requires a key only for Supadata alone", async () => {
+  const settings = require("../settings.js");
+  const storage = createLocalStorage();
+  const adapter = options.createStorageAdapter(null, storage);
+  await adapter.set({ [settings.STORAGE_KEY]: { transcriptProvider: "native", supadataApiKey: "caption-key" } });
+  const elements = {};
+  const document = {
+    readyState: "loading",
+    documentElement: {},
+    addEventListener(name, callback) { this[name] = callback; },
+    getElementById(id) {
+      return elements[id] ??= {
+        value: "",
+        addEventListener(name, callback) { this[name] = callback; },
+      };
+    },
+    querySelectorAll() { return []; },
+  };
+  options.initialize({ document, localStorage: storage, YTD_SETTINGS: settings });
+  const save = () => elements.settingsForm.submit({ preventDefault() {} });
+  const saved = async () => (await adapter.get(settings.STORAGE_KEY))[settings.STORAGE_KEY];
+
+  await document.DOMContentLoaded();
+  assert.equal(elements.transcriptProvider.value, "native-fallback");
+  assert.equal(elements.supadataApiKey.value, "caption-key");
+  elements.transcriptProvider.value = "native";
+  await save();
+  assert.equal(settings.normalize(await saved()).transcriptProvider, "native");
+  assert.equal((await saved()).supadataApiKey, "caption-key");
+
+  elements.supadataApiKey.value = " ";
+  elements.transcriptProvider.value = "native-fallback";
+  await save();
+  assert.equal((await saved()).transcriptProvider, "native-fallback");
+  assert.equal((await saved()).supadataApiKey, "");
+  assert.equal(elements.saveStatus.textContent, options.translate("en", "savedWithoutFallback"));
+
+  elements.transcriptProvider.value = "supadata";
+  await save();
+  assert.equal(elements.saveStatus.textContent, options.translate("en", "addSupadataKey"));
+  assert.equal((await saved()).transcriptProvider, "native-fallback");
+  elements.supadataApiKey.value = "caption-key";
+  await save();
+  assert.equal((await saved()).transcriptProvider, "supadata");
+});
+
 test("non-extension preview safely persists language in localStorage", async () => {
   const localStorage = createLocalStorage();
   const firstSession = options.createStorageAdapter(null, localStorage);

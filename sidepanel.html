@@ -81,6 +81,15 @@
         </div>
       </div>
 
+      <details class="caption-trace" id="captionTrace" lang="zh-CN" hidden>
+        <summary>
+          <span id="captionSummary" aria-live="polite">字幕获取记录</span>
+          <small id="captionVersion"></small>
+        </summary>
+        <div class="caption-config" id="captionConfig"></div>
+        <ol id="captionSteps"></ol>
+      </details>
+
       <!-- LOADING STATE -->
       <div id="loadingState" style="display: none">
         <div class="loading-container">
@@ -100,8 +109,20 @@
           <div class="error-message" id="errorMessage">
             Something went wrong.
           </div>
-          <button class="error-btn" id="errorBtn">Try Again</button>
+          <button type="button" class="error-btn" id="reviewCharge" hidden>查看转录费用</button>
+          <button type="button" class="error-btn" id="errorBtn">重新获取字幕</button>
+          <small id="retryCost" hidden>重新查询现成字幕可能再扣 1 积分</small>
         </div>
+        <dialog id="chargeDialog" lang="zh-CN" aria-labelledby="chargeHeading" aria-describedby="chargeDescription">
+          <h2 id="chargeHeading">确认付费转录</h2>
+          <p id="chargeVideo"></p>
+          <strong id="chargeEstimate"></strong>
+          <p id="chargeDescription">Supadata 将读取这条视频的音频，每分钟约 2 积分，按整分钟向上估算。以服务商实际结算为准。提交后关闭侧栏不会取消收费。</p>
+          <div class="charge-actions">
+            <button type="button" id="declineCharge" autofocus>暂不转录</button>
+            <button type="button" id="confirmCharge">确认本次付费</button>
+          </div>
+        </dialog>
       </div>
 
       <!-- RESULTS -->

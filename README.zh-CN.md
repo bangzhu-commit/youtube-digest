@@ -7,7 +7,7 @@
 ## 本地改动
 
 - 默认直接读取当前 YouTube 页面的字幕，无需 Supadata Key。借鉴 Obsidian Web Clipper 使用的 Defuddle 0.19.4，兼容新旧文字记录面板、JSON3/XML 字幕，并在原地址失效时向 YouTube 播放器接口请求新字幕地址；必要时打开自带文字记录面板。
-- Supadata 改为可选备用。可选“直接读取”“直接读取失败后用 Supadata”“仅 Supadata”。只有主动选择备用或 Supadata 模式才会消耗其额度。
+- YouTube 未返回可读字幕时，已保存 Supadata Key 的用户会自动查询现成字幕。侧栏显示字幕来源、缓存命中和各步失败原因。付费语音转录需要逐次确认。
 - 文字模型支持本机 Codex（新安装默认，使用订阅登录）、OpenRouter、302.ai 和 DeepSeek，模型 ID 可编辑；升级保留已有平台选择，不同平台的 Key 分开保存，切换时不混用。
 - 原文字幕无需模型 Key。中文翻译、概览、解释与润色才调用选定的模型平台。
 - 保留原版侧栏、双语对照、时间戳跳转、搜索和本地缓存。
@@ -55,7 +55,13 @@ python3 native/install_host.py --extension-id YOUR_EXTENSION_ID --vault "/path/t
 
 若本机系统代理使用 Fake-IP DNS，可显式给安装器加 `--allow-fake-ip-dns`；用 `--no-allow-fake-ip-dns` 关闭。兼容仅允许固定小宇宙 HTTPS 下载域使用 benchmark 地址段，仍验证证书，不开放任意内网地址。
 
-字幕默认选“直接读取 YouTube 页面”。此模式完全不调用 Supadata。需要备用时自行选择相应模式并输入 Supadata Key；其请求限定 `mode=native`，不会自动购买语音转录。实际费用看各平台实时价格和用量。
+### YouTube 字幕与费用
+
+升级已解压的扩展时，请在原文件夹更新文件，在同一个 Chrome 用户配置的 `chrome://extensions` 页面找到原有插件，点“重新加载”，再刷新 YouTube。为保留设置和笔记，请勿卸载重装。
+
+1. **先读 YouTube。** 1.7.0 新安装和从旧版“仅 YouTube”升级时，默认都先读 YouTube。直接读取失败且已保存 Supadata Key 时，插件自动以 `mode=native` 查询现成字幕。每次查询可能扣 1 积分，即使没有字幕（HTTP 206）也可能扣费。没填 Key 仍可直接读取 YouTube。
+2. **看侧栏定位问题。** 侧栏会区分没有字幕、有字幕轨但读不到、缺少或无效的 Key、限流或额度不足等情况。如需禁用备用查询，在设置中重新选择仅直接读取 YouTube 并保存。旧版“仅 Supadata”的选择会保留。
+3. **自行决定是否付费转录。** 只有 Supadata 明确返回没有字幕时，插件才会提供语音转录选项。确认前请核对视频、时长和预计积分。预估时长向上取整到分钟，每分钟按 2 积分估算，实际扣费以 [Supadata 计费说明](https://docs.supadata.ai/get-transcript#pricing) 为准。一次确认只授权当前视频的一次 `mode=generate` 请求。已保存任务可继续查询进度。提交结果不明时，插件不会自动重新提交，请先核对 Supadata 用量。
 
 ## 翻译质量
 
@@ -65,7 +71,7 @@ python3 native/install_host.py --extension-id YOUR_EXTENSION_ID --vault "/path/t
 
 ## 支持范围与验收
 
-支持 Chrome 116+、带原生字幕的普通公开 `youtube.com/watch` 页面。播放器备用请求在当前 YouTube 页面的 MAIN world 同源执行，不新增代理或浏览器权限，不需要 Defuddle 云服务或 API Key。YouTube 页面与字幕接口仍可能变化；全部原生路径失败时可刷新重试，或选择 Supadata 备用。YouTube 无字幕视频仍需额外语音转录；本版整集本地转写仅用于支持的小宇宙公开单集。Shorts、直播和受限视频未验证。
+支持 Chrome 116+ 和普通公开的 `youtube.com/watch` 页面。直接读取在 YouTube 页面同源执行，无需额外代理权限、Defuddle 云服务或 API Key。YouTube 页面与字幕接口可能变化。直播结束后，回放字幕可能还在处理中，可以稍后重试，节省付费转录费用。Shorts、正在直播和受限的视频尚未验证。
 
 验证命令：`npm test`、`npm run check`、`npm run package`。测试通过只能说明本地逻辑通过；真实 Key、额度、视频页面仍要实测。安装后用真实视频检查字幕、时间戳跳转和双语翻译。
 

@@ -15,6 +15,7 @@
 // chrome.storage.local and are never part of the extension source.
 importScripts("settings.js");
 importScripts("native-transcript.js");
+importScripts("supadata.js");
 importScripts("media-platform.js");
 importScripts("podcast-reading.js");
 
@@ -421,11 +422,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   // We need to return true to indicate we'll respond asynchronously
-  if (message.action === "fetchTranscript") {
-    handleFetchTranscript(message.videoId, message.tabId)
+  if (["fetchTranscript", "pollTranscript", "confirmTranscription"].includes(message.action)) {
+    if (sender?.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("sidepanel.html")) {
+      sendResponse({ success: false, error: "PANEL_ONLY", message: "请从 Digest 侧栏获取字幕。" });
+      return false;
+    }
+    handleFetchTranscript(message.videoId, message.tabId, message.action, message.token)
       .then(sendResponse)
-      .catch((err) => sendResponse({ error: err.message }));
-    return true; // Keep the message channel open for async response
+      .catch(() => sendResponse({ success: false, error: "CAPTION_STATE",
+        message: "未能读取字幕或保存任务。若已确认转录，请先检查 Supadata 任务与用量。" }));
+    return true;
   }
 
   if (message.action === "analyzeTranscript") {
@@ -471,6 +477,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       message.channelName,
       message.selectedText,
       trusted,
+      sender?.tab?.id,
     )
       .then(sendResponse)
       .catch((err) => sendResponse({ success: false, error: err.message }));
@@ -594,6 +601,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     debugLog("[YouTube Digest BG] Relay request:", message.payload?.action);
     (async () => {
       try {
+        if (message.payload?.action === "getVideoInfo" && Number.isInteger(message.tabId)) {
+          if (!trustedExtensionPage(sender) || !await currentWatchTab(message.tabId, message.videoId)) {
+            sendResponse({ success: false, error: "VIDEO_CHANGED" });
+            return;
+          }
+          const info = await getPlayerVideoDetails(message.tabId);
+          const response = info?.videoId === message.videoId ? info : await handleGetVideoInfo(message.tabId);
+          sendResponse({ success: true, response });
+          return;
+        }
         // Query specifically for YouTube tabs to avoid side panel context issues
         // Try multiple query strategies to find the right tab
         let tabs = await chrome.tabs.query({
@@ -689,9 +706,15 @@ async function getPlayerVideoDetails(tabId) {
       func: () => {
         try {
           const player = document.getElementById("movie_player");
-          const details = player?.getPlayerResponse?.()?.videoDetails;
+          const activeId = new URL(location.href).searchParams.get("v");
+          const response = [player?.getPlayerResponse?.(), window.ytInitialPlayerResponse]
+            .find(item => item?.videoDetails?.videoId === activeId);
+          const details = response?.videoDetails;
           if (!details) return null;
+          const broadcast = response.microformat?.playerMicroformatRenderer?.liveBroadcastDetails;
           return {
+            videoId: details.videoId,
+            live: details.isLive === true || (broadcast?.isLiveNow === true && !broadcast.endTimestamp),
             title: details.title || "",
             channelName: details.author || "",
             description: details.shortDescription || "",
@@ -710,259 +733,207 @@ async function getPlayerVideoDetails(tabId) {
 }
 
 // ============================================================
-// TRANSCRIPT FETCHING VIA SUPADATA API
+// CAPTION RETRIEVAL AND ONE-VIDEO TRANSCRIPTION CONSENT
 // ============================================================
 
-/**
- * Fetches the transcript for a YouTube video using Supadata API.
- *
- * Supadata is a specialized service that reliably extracts transcripts
- * from YouTube videos. It handles all the complexity of parsing YouTube's
- * internal data structures, dealing with different caption formats, etc.
- *
- * API Docs: https://docs.supadata.ai
- *
- * @param {string} videoId - The YouTube video ID (e.g., "dQw4w9WgXcQ")
- * @returns {Object} - { success, transcript, transcriptText, language } or { success: false, error }
- */
-async function handleFetchTranscript(videoId, tabId) {
-  const settings = await getSettings();
-  // Never charge the optional transcript provider unless explicitly selected.
-  if (settings.transcriptProvider === "supadata") return handleFetchSupadataTranscript(videoId);
-  let result;
+// One operation per video, including across windows. The panel schedules free
+// status checks so a service worker restart never needs to resubmit a job.
+const captionFlights = new Map();
+const offerKey = id => "ytd_offer_" + id;
+const jobKey = id => "ytd_job_" + id;
+const captionError = (error, message, report) => ({ success: false, error, message, report });
+const changedVideo = report => captionError("VIDEO_CHANGED", "当前视频已变化。请切回要阅读的视频重试。", report);
+const step = (name, text, state = "info") => ({ name, text, state });
+
+async function currentWatchTab(tabId, videoId) {
+  if (!Number.isInteger(tabId)) return false;
   try {
-    YTD_SETTINGS.canonicalYouTubeUrl(videoId);
-    if (!Number.isInteger(tabId)) throw new Error("YouTube tab unavailable");
     const tab = await chrome.tabs.get(tabId);
-    if (new URL(tab.url).origin !== "https://www.youtube.com"
-      || new URL(tab.url).searchParams.get("v") !== videoId) throw new Error("Video changed");
-    const injected = await chrome.scripting.executeScript({
-      target: { tabId }, world: "MAIN", func: readNativeTranscript, args: [videoId],
-    });
-    result = injected[0]?.result || { success: false, error: "NATIVE_TRANSCRIPT_UNAVAILABLE" };
-  } catch (_) {
-    result = { success: false, error: "NATIVE_TRANSCRIPT_UNAVAILABLE",
-      message: "无法读取当前 YouTube 页面字幕。请刷新视频或先打开‘显示文字记录’后重试。" };
-  }
-  if (result.success || result.error === "VIDEO_CHANGED") return result;
-  if (settings.transcriptProvider === "native-fallback" && settings.supadataApiKey) {
-    return handleFetchSupadataTranscript(videoId);
-  }
-  return result;
+    const current = new URL(tab.url);
+    return tab.active !== false && current.origin === "https://www.youtube.com" &&
+      current.pathname === "/watch" && current.searchParams.get("v") === videoId &&
+      (!tab.pendingUrl || YTD_MEDIA.identify(tab.pendingUrl)?.id === videoId);
+  } catch { return false; }
 }
 
-async function handleFetchSupadataTranscript(videoId) {
-  try {
-    const settings = await getSettings();
-    if (!settings.supadataApiKey) {
-      return {
-        success: false,
-        error: "NO_SUPADATA_KEY",
-        message: "Supadata API key not configured. Open YouTube Digest Settings.",
-      };
-    }
-
-    // Share only the canonical watch URL. This strips playlist, referral,
-    // timestamp, and other browsing parameters from the active tab URL.
-    const canonicalVideoUrl = YTD_SETTINGS.canonicalYouTubeUrl(videoId);
-    // Using the universal transcript endpoint with text=false to get timestamped chunks
-    const apiUrl = new URL("https://api.supadata.ai/v1/transcript");
-    apiUrl.searchParams.set("url", canonicalVideoUrl);
-    apiUrl.searchParams.set("text", "false"); // Get timestamped chunks, not plain text
-    apiUrl.searchParams.set("lang", "zh"); // Prefer existing Chinese captions; otherwise the provider returns an available track.
-    // Caption-only product scope: never fall back to paid AI transcription.
-    apiUrl.searchParams.set("mode", "native");
-
-    // Make the API request
-    const response = await fetch(apiUrl.toString(), {
-      method: "GET",
-      headers: {
-        "x-api-key": settings.supadataApiKey,
-      },
-    });
-
-    // Handle async jobs (for videos > 20 minutes, Supadata returns a job ID)
-    if (response.status === 202) {
-      const jobData = await response.json();
-      // Poll for the result
-      return await pollTranscriptJob(jobData.jobId, settings.supadataApiKey);
-    }
-
-    if (response.status === 206) {
-      return {
-        success: false,
-        error: "NO_TRANSCRIPT",
-        message: "No native subtitle track is available for this video.",
-      };
-    }
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      if (response.status === 401) {
-        return {
-          success: false,
-          error: "INVALID_SUPADATA_KEY",
-          message: "Your Supadata API key is invalid. Open YouTube Digest Settings.",
-        };
-      }
-      if (response.status === 404) {
-        return {
-          success: false,
-          error: "NO_TRANSCRIPT",
-          message: "No subtitles found for this video.",
-        };
-      }
-      if (response.status === 429) {
-        return {
-          success: false,
-          error: "RATE_LIMITED",
-          message:
-            "Supadata rate limit reached. Please wait a minute and try again.",
-        };
-      }
-      throw new Error(
-        errorData.message || `Supadata API error: ${response.status}`,
-      );
-    }
-
-    const data = await response.json();
-
-    // Parse the response into our internal format
-    // Supadata returns: { content: [{ text, offset, duration, lang }], lang, availableLangs }
-    const transcript = [];
-    let transcriptTextPlain = ""; // Plain text for display/export
-    let transcriptTextTimestamped = ""; // Timestamped text for AI analysis
-
-    if (data.content && Array.isArray(data.content)) {
-      for (const chunk of data.content) {
-        if (chunk.text) {
-          // Clean up caption artifacts:
-          // ">>" = speaker change marker from YouTube auto-captions
-          const cleanText = chunk.text.replace(/>> ?/g, "").trim();
-          if (!cleanText) continue; // Skip if nothing left after cleanup
-
-          // offset is in milliseconds, convert to seconds
-          const startSeconds = Math.floor((chunk.offset || 0) / 1000);
-          const minutes = Math.floor(startSeconds / 60);
-          const seconds = startSeconds % 60;
-          const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
-
-          transcript.push({
-            text: cleanText,
-            start: startSeconds,
-            duration: Math.floor((chunk.duration || 0) / 1000),
-            language: chunk.lang || data.lang || null,
-          });
-
-          // Plain text without timestamps (for display/export)
-          transcriptTextPlain += cleanText + " ";
-
-          // Timestamped text for DeepSeek (format: [MM:SS] text)
-          // This allows the model to reference actual transcript positions.
-          transcriptTextTimestamped += `[${timestamp}] ${cleanText}\n`;
-        }
-      }
-    }
-
-    if (transcript.length === 0) {
-      return {
-        success: false,
-        error: "EMPTY_TRANSCRIPT",
-        message: "Supadata returned an empty transcript for this video.",
-      };
-    }
-
-    return {
-      success: true,
-      transcript: transcript,
-      transcriptText: transcriptTextPlain.trim(), // For display
-      transcriptTextTimestamped: transcriptTextTimestamped.trim(), // For AI
-      language: typeof data.lang === "string" ? data.lang : null,
-    };
-  } catch (error) {
-    console.error("Transcript fetch error:", error);
-    return {
-      success: false,
-      error: error.message || "Failed to fetch transcript",
-    };
+function describeYouTube(result) {
+  const d = result?.nativeDetails;
+  if (!d) return [step("YouTube", result?.success ? "已取得字幕" : "未能读取页面，可能需要刷新视频。", result?.success ? "ok" : "warn")];
+  // Only bounded counts and known labels may reach diagnostics or storage.
+  const count = n => Number.isInteger(n) && n > 0 && n < 10000 ? n : 0;
+  const status = n => count(n) ? "，HTTP " + count(n) : "";
+  const steps = [step("页面字幕", d.pageAvailable ? "列出 " + count(d.pageTracks) + " 条字幕轨" : "播放器信息尚未就绪")];
+  if (d.players) {
+    steps.push(step("播放器接口", count(d.playerResponses) + "/" + count(d.players) +
+      " 次有效响应，最多 " + count(d.playerTracks) + " 条轨道" + status(d.playerHttpStatus), d.playerResponses ? "info" : "warn"));
   }
+  const viaTrack = result.success && result.source !== "youtube-transcript";
+  if (d.attempts || d.tracks) {
+    const detail = viaTrack ? "已读到正文" : !d.attempts ? "没有可用的字幕地址" :
+      count(d.attempts) + " 次请求，" + count(d.empty) + " 次空响应" + status(d.httpStatus) + "，未读到有效内容";
+    steps.push(step("字幕地址", detail, viaTrack ? "ok" : "warn"));
+  }
+  const panel = { missing: "未找到文字记录入口", empty: "面板未返回可读文字", loading: "等待超时，面板仍在加载", ready: "已取得文字记录" };
+  if (Object.hasOwn(panel, d.panel)) steps.push(step("文字记录", panel[d.panel], d.panel === "ready" ? "ok" : "warn"));
+  return steps;
 }
 
-/**
- * Polls for transcript job completion (for long videos).
- * Supadata processes videos > 20 minutes asynchronously.
- *
- * @param {string} jobId - The job ID returned by the initial request
- * @returns {Object} - Same format as handleFetchTranscript
- */
-async function pollTranscriptJob(jobId, supadataApiKey) {
-  const maxAttempts = 60; // Max 60 seconds of polling
-  const pollInterval = 1000; // Poll every 1 second
+function handleFetchTranscript(videoId, tabId, action = "fetchTranscript", token) {
+  const active = captionFlights.get(videoId);
+  if (active) {
+    if (active.tabId === tabId && active.action === action && active.token === token) return active.promise;
+    return Promise.resolve(captionError("BUSY", "这个视频有任务正在进行，请稍后查看进度。"));
+  }
+  const promise = runCaptionFlow(videoId, tabId, action, token)
+    .finally(() => captionFlights.delete(videoId));
+  captionFlights.set(videoId, { tabId, action, token, promise });
+  return promise;
+}
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    // Wait before polling
-    await new Promise((resolve) => setTimeout(resolve, pollInterval));
+async function runCaptionFlow(videoId, tabId, action, token) {
+  const url = YTD_SETTINGS.canonicalYouTubeUrl(videoId);
+  const settings = await getSettings();
+  const provider = settings.transcriptProvider;
+  const apiKey = settings.supadataApiKey;
+  const report = { provider, hasKey: Boolean(apiKey), steps: [] };
+  if (!await currentWatchTab(tabId, videoId)) return changedVideo(report);
+  const storage = chrome.storage.local;
+  const key = jobKey(videoId);
+  const job = (await storage.get(key))[key];
+  const offerId = offerKey(videoId);
+  const noKey = () => {
+    report.steps.push(step("Supadata", "未发请求，当前配置没有密钥。", "warn"));
+    return captionError("NO_SUPADATA_KEY", "请打开设置，填写 Supadata Key 并保存，再回来重试。", report);
+  };
 
-    const response = await fetch(
-      `https://api.supadata.ai/v1/transcript/${encodeURIComponent(jobId)}`,
-      {
-        headers: { "x-api-key": supadataApiKey },
-      },
-    );
-
-    if (!response.ok) {
-      throw new Error(`Job polling failed: ${response.status}`);
+  if (action === "confirmTranscription") {
+    // A valid offer exists only after a definitive no-captions response.
+    // Check it in the worker, independent of the panel's confirmation dialog.
+    const offer = (await chrome.storage.session.get(offerId))[offerId];
+    if (job || !offer || !token || offer.token !== token || offer.tabId !== tabId ||
+        offer.videoId !== videoId || offer.provider !== provider || provider === "native" ||
+        Date.now() > offer.expires) {
+      return captionError("OFFER_EXPIRED", "本次确认已失效或任务已经提交。请重新查看字幕状态。", report);
     }
-
-    const data = await response.json();
-
-    if (data.status === "completed") {
-      // Parse the completed transcript
-      const transcript = [];
-      let transcriptTextPlain = "";
-      let transcriptTextTimestamped = "";
-
-      if (data.content && Array.isArray(data.content)) {
-        for (const chunk of data.content) {
-          if (chunk.text) {
-            // Clean up caption artifacts (">>" = speaker change marker)
-            const cleanText = chunk.text.replace(/>> ?/g, "").trim();
-            if (!cleanText) continue;
-
-            const startSeconds = Math.floor((chunk.offset || 0) / 1000);
-            const minutes = Math.floor(startSeconds / 60);
-            const seconds = startSeconds % 60;
-            const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
-
-            transcript.push({
-              text: cleanText,
-              start: startSeconds,
-              duration: Math.floor((chunk.duration || 0) / 1000),
-              language: chunk.lang || data.lang || null,
-            });
-            transcriptTextPlain += cleanText + " ";
-            transcriptTextTimestamped += `[${timestamp}] ${chunk.text}\n`;
-          }
-        }
-      }
-
-      return {
-        success: true,
-        transcript: transcript,
-        transcriptText: transcriptTextPlain.trim(),
-        transcriptTextTimestamped: transcriptTextTimestamped.trim(),
-        language: typeof data.lang === "string" ? data.lang : null,
-      };
-    }
-
-    if (data.status === "failed") {
-      throw new Error("Transcript processing failed");
-    }
-
-    // Status is 'queued' or 'active' — keep polling
+    report.steps = offer.steps;
+    if (!apiKey) return noKey();
+    const details = await getPlayerVideoDetails(tabId);
+    if (details?.videoId !== videoId || details.live || details.duration !== offer.seconds ||
+        !await currentWatchTab(tabId, videoId)) return changedVideo(report);
+    await chrome.storage.session.remove(offerId);
+    // Reserve before dispatch. A lost response must never trigger a second purchase.
+    const reservation = { mode: "generate", started: Date.now(), steps: report.steps };
+    await storage.set({ [key]: reservation });
+    return querySupadata({ videoId, tabId, url, apiKey, report, job: reservation });
   }
 
-  throw new Error("Transcript processing timed out");
+  if (provider !== "native" && job) {
+    report.steps = job.steps || [];
+    if (job.jobId) {
+      if (!apiKey) return noKey();
+      return querySupadata({ videoId, tabId, url, apiKey, report, job });
+    }
+    if (Date.now() - job.started < 3600000) {
+      report.steps.push(step("付费转录", "上次提交结果未确认，未再次提交。", "warn"));
+      return captionError("UNKNOWN_SUBMISSION", "请先到 Supadata 核对任务与用量。为避免重复扣费，一小时内暂停新提交。", report);
+    }
+    await storage.remove(key);
+  }
+  // A delayed poll, even after a restart or a settings change, cannot spend a credit.
+  if (action !== "fetchTranscript") {
+    return captionError("JOB_CLOSED", "任务已结束或设置已变化，请重新查看字幕。", report);
+  }
+  if (chrome.storage.session) await chrome.storage.session.remove(offerId);
+  if (provider === "supadata") {
+    report.steps.push(step("YouTube", "设置为仅 Supadata，跳过页面读取。"));
+  } else {
+    let result;
+    try {
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId }, world: "MAIN", func: readNativeTranscript, args: [videoId],
+      });
+      result = injected[0]?.result;
+    } catch { /* A failed page injection can still use existing remote captions. */ }
+    if (result?.error === "VIDEO_CHANGED" || !await currentWatchTab(tabId, videoId)) return changedVideo(report);
+    report.steps = describeYouTube(result);
+    if (result?.success && result.transcript?.length) {
+      report.steps.push(step("Supadata", "YouTube 已成功，未调用。"));
+      // Return only caption fields. The page cannot supply a job, offer or error.
+      const { transcript, transcriptText, transcriptTextTimestamped, language, source } = result;
+      return { success: true, transcript, transcriptText, transcriptTextTimestamped, language, source, report };
+    }
+    if (result?.nativeDetails?.live) {
+      report.steps.push(step("Supadata", "直播尚未结束，跳过云端查询。"));
+      return captionError("LIVE", "当前仍在直播，请等回放上线并生成字幕后再试。", report);
+    }
+    if (provider === "native") {
+      report.steps.push(step("Supadata", "设置为仅 YouTube，未调用。"));
+      return captionError("NATIVE_ONLY", "未读到 YouTube 字幕。可在设置中启用 Supadata 备用。", report);
+    }
+  }
+  if (!apiKey) return noKey();
+  // Reading several native tracks can take time. Honor a setting changed meanwhile.
+  const latest = await getSettings();
+  if (latest.transcriptProvider !== provider || latest.supadataApiKey !== apiKey) {
+    report.steps.push(step("Supadata", "设置已改变，本次未调用。"));
+    return captionError("SETTINGS_CHANGED", "请使用新设置重新查找字幕。", report);
+  }
+  if (!await currentWatchTab(tabId, videoId)) return changedVideo(report);
+  chrome.runtime.sendMessage({ action: "transcriptProgress", videoId, tabId, report })
+    .catch(() => {});
+  return querySupadata({ videoId, tabId, url, apiKey, report, job: { mode: "native", started: Date.now(), steps: report.steps } });
+}
+
+async function querySupadata({ videoId, tabId, url, apiKey, report, job }) {
+  const storage = chrome.storage.local;
+  const key = jobKey(videoId);
+  const paid = job.mode === "generate";
+  const label = paid ? "付费转录" : "Supadata 现成字幕";
+  const result = await YTD_SUPADATA.request({ url, apiKey, mode: job.mode, jobId: job.jobId });
+  const http = result.httpStatus ? "HTTP " + result.httpStatus + " · " : "";
+  if (result.pending) {
+    if (!job.jobId) await storage.set({ [key]: { ...job, jobId: result.jobId } });
+    report.steps.push(step(label, http + "正在处理，后续仅查询任务状态。", "working"));
+    return { success: false, pending: true, paid, report };
+  }
+  if (result.success) {
+    report.steps.push(step(label, http + "已获取 " + result.transcript.length + " 条字幕", "ok"));
+    // A user may close the panel while waiting for a billable job. Store the
+    // finished result before releasing its reservation, including synchronous jobs.
+    if (paid || job.jobId) {
+      const { transcript, transcriptText, transcriptTextTimestamped, language, source } = result;
+      try {
+        await storage.set({ ["digest_" + videoId]: { transcript, transcriptText,
+          transcriptTimestamped: transcriptTextTimestamped, transcriptLanguage: language,
+          transcriptSource: source, captionReport: report, transcriptSourcePolicy: "chinese-native-first-v1", timestamp: Date.now() } });
+        await storage.remove(key);
+      } catch {
+        report.steps.push(step("本地缓存", "未能保存，请尽快导出字幕。", "warn"));
+      }
+    }
+    return { ...result, report };
+  }
+
+  report.steps.push(step(label, http + result.message, "warn"));
+  const ended = job.jobId ? ["JOB_FAILED", "JOB_NOT_FOUND", "NO_TRANSCRIPT", "TRANSCRIPTION_FAILED"].includes(result.error) : result.terminal;
+  if (ended && (paid || job.jobId)) await storage.remove(key);
+  if (!ended && (paid || job.jobId)) {
+    const note = job.jobId ? "已保留任务，重试只查进度。" : "提交结果未知，请先核对用量。不会自动重新提交。";
+    return { ...result, report, message: note, resume: Boolean(job.jobId) };
+  }
+  if (paid || result.error !== "NO_TRANSCRIPT") return { ...result, report };
+
+  const details = await getPlayerVideoDetails(tabId);
+  if (!await currentWatchTab(tabId, videoId)) return changedVideo(report);
+  if (details?.videoId !== videoId || details.live || !Number.isSafeInteger(details.duration) || details.duration <= 0) {
+    report.steps.push(step("付费转录", "无法核实视频时长或仍在直播，未提交。"));
+    return { ...result, report, message: "可等回放处理完成再试。确认视频时长前不会发起转录。" };
+  }
+  const offer = { token: crypto.randomUUID(), videoId, tabId, provider: report.provider,
+    title: typeof details.title === "string" ? details.title.slice(0, 160) : "",
+    seconds: details.duration, credits: Math.ceil(details.duration / 60) * 2, expires: Date.now() + 600000 };
+  await chrome.storage.session.set({ [offerKey(videoId)]: { ...offer, steps: report.steps } });
+  return { ...result, report, offer, message: "可等待 YouTube 生成字幕，或查看本次付费转录费用。尚未提交转录。" };
 }
 
 // ============================================================
@@ -1259,6 +1230,7 @@ async function handleSaveNote(
   channelName,
   selectedText,
   allowAi = true,
+  noteTabId,
 ) {
   try {
     const canonicalVideoUrl = YTD_SETTINGS.canonicalYouTubeUrl(videoId);
@@ -1310,13 +1282,15 @@ async function handleSaveNote(
       debugLog("[YouTube Digest] No cached transcript, fetching...");
     }
 
-    // If no cached transcript, fetch it
+    // A note shortcut never spends Supadata credits or accepts paid offers.
     if (!transcript) {
-      const transcriptResult = await handleFetchTranscript(videoId);
-      if (!transcriptResult.success) {
-        return { success: false, error: "Could not fetch transcript" };
+      if (await currentWatchTab(noteTabId, videoId)) {
+        const injected = await chrome.scripting.executeScript({
+          target: { tabId: noteTabId }, world: "MAIN", func: readNativeTranscript, args: [videoId],
+        });
+        transcript = injected[0]?.result?.transcript;
       }
-      transcript = transcriptResult.transcript;
+      if (!transcript?.length) return { success: false, error: "请先在 Digest 侧栏获取字幕，再添加笔记。" };
     }
 
     // Find the transcript line at the current timestamp

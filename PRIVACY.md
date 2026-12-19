@@ -2,7 +2,9 @@
 
 This copy has no developer server, analytics or telemetry. Native subtitle reading runs only on the YouTube video requested by the side panel, verifies its video ID, and uses YouTube's same-origin caption URLs, player API or built-in transcript panel. Player requests contain that video ID and a client context; WEB requests use the current page's client version, locale and visitor data when available. The browser handles the current YouTube session normally; the extension does not extract cookies or send this context to another service. It does not access other browsing content and receives no API credentials.
 
-Supadata receives the canonical video URL and its own key only if the user selects a Supadata mode. Native-only mode never calls Supadata. YouTube speech transcription is not performed.
+By default, a failed YouTube read triggers an existing-caption lookup with Supadata if its key is saved. This also applies to upgrades from the old YouTube-only setting. Supadata receives the canonical watch URL and its own key. Supadata-only mode skips the direct read. To prevent Supadata lookups, select YouTube only in Settings and save.
+
+When Supadata reports no captions, the side panel can ask permission to transcribe that video's audio. Confirmation lets Supadata process the video from its URL. The extension stores job IDs, status details, caption sources and transcripts in the local Chrome profile so it can display diagnostics and resume a job without submitting it again.
 
 Translation, overview, explanations and note cleanup send the required transcript/context directly to OpenRouter, 302.ai or DeepSeek with the selected provider's key, or through the local Codex CLI to OpenAI using an existing ChatGPT login. Reviewed translation sends each subtitle batch, up to two neighboring segments on either side (at most 2000 characters per side), and the draft for a second accuracy/revision call. Quick mode uses one call. The local Skill and personal configuration files are not transmitted. Each service applies its own data and pricing policies. No key is passed into YouTube's page context.
 

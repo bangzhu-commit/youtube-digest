@@ -18,12 +18,22 @@ var YTD_SETTINGS = (() => {
     aiBaseUrl: PROVIDERS.codex.baseUrl,
     aiModel: PROVIDERS.codex.model,
     supadataApiKey: "",
-    transcriptProvider: "native",
+    transcriptProvider: "native-fallback",
+    transcriptPolicyVersion: 2,
     translationQuality: "reviewed",
   });
 
   function isLegacyCustom(input) {
     return !!input && input.provider === "custom";
+  }
+
+  function transcriptProviderFor(input) {
+    if (input.transcriptProvider === "supadata") return "supadata";
+    // Earlier builds saved "native" by default even when a key was present.
+    // A versioned choice of YouTube only is an explicit opt-out.
+    if (input.transcriptProvider === "native" &&
+        input.transcriptPolicyVersion === DEFAULTS.transcriptPolicyVersion) return "native";
+    return DEFAULTS.transcriptProvider;
   }
 
   function normalize(input = {}) {
@@ -47,8 +57,8 @@ var YTD_SETTINGS = (() => {
         typeof input.supadataApiKey === "string"
           ? input.supadataApiKey.trim()
           : "",
-      transcriptProvider: ["native", "native-fallback", "supadata"].includes(input.transcriptProvider)
-        ? input.transcriptProvider : "native",
+      transcriptProvider: transcriptProviderFor(input),
+      transcriptPolicyVersion: DEFAULTS.transcriptPolicyVersion,
       translationQuality: input.translationQuality === "quick" ? "quick" : "reviewed",
     };
   }

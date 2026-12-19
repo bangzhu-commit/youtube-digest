@@ -262,10 +262,12 @@ function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
 document.addEventListener("DOMContentLoaded", async () => {
   setTranscriptModeButtons("zh");
   setupEventListeners();
+  setupChargeDialog();
   await evictOldCacheEntries(20);
 
   try {
     const config = await chrome.runtime.sendMessage({ action: "checkConfig" });
+    captionConfig = config || {};
     currentTranslationQuality = config?.translationQuality === "quick" ? "quick" : "reviewed";
   } catch (_) { /* Use the reviewed default if the service worker is restarting. */ }
 
@@ -282,9 +284,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     checkCurrentTab();
     sendResponse({ success: true });
   }
-  if (message.action === "transcriptProgress") {
-    // Background is telling us the transcript fetch status changed
-    updateLoading(message.title, message.subtitle);
+  if (message.action === "transcriptProgress" && message.videoId === currentVideoId &&
+      message.tabId === youtubeTabId && captionRun?.busy && sender?.id === chrome.runtime.id && !sender.tab) {
+    renderCaptionTrace("正在查询 Supadata", message.report, true);
+    updateLoading("正在查找现成字幕", "这次查询可能消耗 1 积分，不会自动转录。");
     sendResponse({ success: true });
   }
   if (message.action === "noteSaved") {
@@ -351,6 +354,10 @@ function handleFrontTabUrl(url) {
   }
 
   const newVideoId = extractVideoId(url);
+  if (newVideoId !== currentVideoId) {
+    tabCheckNumber++;
+    cancelCaptionRun();
+  }
   // Refresh when the video changed, or when we're not currently showing
   // results (e.g. user went home, then clicked back into the same video).
   if (newVideoId !== currentVideoId || !panelIsShowingResults()) {
@@ -476,14 +483,16 @@ function setNotesFilter(showAll) {
 // ============================================================
 
 async function checkCurrentTab() {
+  const check = ++tabCheckNumber;
   try {
     // The panel belongs only to the active tab. Looking for another open
     // YouTube tab here can keep an old transcript visible on a non-YouTube
     // page, so never fall back to background tabs.
     const tabs = await chrome.tabs.query({
       active: true,
-      lastFocusedWindow: true,
+      ...(panelWindowId === null ? { lastFocusedWindow: true } : { windowId: panelWindowId }),
     });
+    if (check !== tabCheckNumber) return;
     const tab = tabs[0] || null;
 
     debugLog("[YouTube Digest Panel] Found tab:", tab?.id, tab?.url);
@@ -505,13 +514,21 @@ async function checkCurrentTab() {
 
     if (videoId) {
       currentVideoUrl = tab.url;
+      if (currentVideoId !== videoId) document.getElementById("videoInfo").style.display = "none";
+      currentVideoTitle = "";
+      currentChannelName = "";
+      currentVideoDescription = "";
+      currentVideoDuration = 0;
 
       try {
         // Route through background script for reliable message passing
         const result = await chrome.runtime.sendMessage({
           action: "relayToContent",
+          tabId: tab.id,
+          videoId,
           payload: { action: "getVideoInfo" },
         });
+        if (check !== tabCheckNumber) return;
         debugLog("[YouTube Digest Panel] getVideoInfo result:", result);
         if (result.success && result.response) {
           currentVideoTitle = result.response.title || "";
@@ -520,6 +537,7 @@ async function checkCurrentTab() {
           currentVideoDuration = result.response.duration || 0;
         }
       } catch (e) {
+        if (check !== tabCheckNumber) return;
         console.error("[YouTube Digest Panel] getVideoInfo error:", e);
         currentVideoTitle = "";
         currentChannelName = "";
@@ -527,7 +545,7 @@ async function checkCurrentTab() {
         currentVideoDuration = 0;
       }
 
-      startDigest(videoId, tab.url);
+      if (check === tabCheckNumber) await startDigest(videoId, tab.url);
     } else {
       showState("welcome");
     }
@@ -566,9 +584,177 @@ function extractVideoId(url) {
 // DIGEST PIPELINE
 // ============================================================
 
+let captionRun = null;
+let captionConfig = {};
+let currentCaptionReport = null;
+let currentTranscriptSource = null;
+let pendingOffer = null;
+let tabCheckNumber = 0;
+
+function cancelCaptionRun() {
+  if (captionRun) clearTimeout(captionRun.timer);
+  captionRun = null;
+  pendingOffer = null;
+  const dialog = document.getElementById("chargeDialog");
+  if (dialog?.open) dialog.close();
+}
+
+function renderCaptionTrace(summary, report, expanded = false, cached = false) {
+  const trace = document.getElementById("captionTrace");
+  if (!trace) return;
+  trace.hidden = false;
+  trace.open = expanded;
+  document.getElementById("captionSummary").textContent = summary;
+  document.getElementById("captionVersion").textContent = "v" + chrome.runtime.getManifest().version;
+  const provider = report?.provider || captionConfig.transcriptProvider;
+  const mode = { native: "仅 YouTube", "native-fallback": "YouTube 优先，Supadata 备用", supadata: "仅 Supadata" }[provider];
+  const hasKey = report?.hasKey ?? captionConfig.hasSupadataKey;
+  const config = document.getElementById("captionConfig");
+  config.textContent = cached ? "本次使用本地缓存，没有发起字幕请求。下方为上次获取记录。" :
+    [mode, typeof hasKey === "boolean" ? (hasKey ? "已填密钥" : "未填密钥") : ""].filter(Boolean).join(" · ");
+  const list = document.getElementById("captionSteps");
+  list.replaceChildren();
+  for (const item of report?.steps || []) {
+    const row = document.createElement("li");
+    row.dataset.state = item.state;
+    const name = document.createElement("strong");
+    name.textContent = item.name;
+    const detail = document.createElement("span");
+    detail.textContent = item.text;
+    row.append(name, detail);
+    list.appendChild(row);
+  }
+}
+
+function showCaptionSource(cached = false) {
+  const names = { "youtube-captions": "YouTube 页面字幕", "youtube-player-captions": "YouTube 播放器字幕",
+    "youtube-transcript": "YouTube 文字记录", "supadata-native": "Supadata 现成字幕", "supadata-generate": "Supadata 付费转录" };
+  const label = names[currentTranscriptSource] || "字幕";
+  renderCaptionTrace((cached ? "缓存 · " : "") + label + " · " + currentTranscript.length + " 条", currentCaptionReport, false, cached);
+}
+
+function showCaptionFailure(result) {
+  const titles = {
+    NO_SUPADATA_KEY: "未配置 Supadata 密钥", NO_TRANSCRIPT: "没有找到现成字幕",
+    NATIVE_ONLY: "YouTube 字幕读取失败", LIVE: "直播正在进行",
+    INVALID_SUPADATA_KEY: "Supadata 密钥验证失败", RATE_LIMITED: "Supadata 请求受限",
+    QUOTA_EXCEEDED: "Supadata 积分不足", PLAN_REQUIRED: "Supadata 套餐受限",
+    PAYMENT_FAILED: "Supadata 付款失败", FORBIDDEN: "Supadata 访问受限",
+    RESOURCE_NOT_FOUND: "Supadata 找不到视频", EMPTY_TRANSCRIPT: "字幕正文为空",
+    SUPADATA_NETWORK: "无法连接 Supadata", SUPADATA_TIMEOUT: "Supadata 请求超时",
+    SUPADATA_SERVER_ERROR: "Supadata 服务暂时异常", UNKNOWN_SUBMISSION: "转录提交状态待核对",
+    JOB_FAILED: "转录任务失败", JOB_NOT_FOUND: "任务结果不可用", TRANSCRIPTION_FAILED: "未生成转录",
+    VIDEO_CHANGED: "视频已切换", OFFER_EXPIRED: "付费确认失效", CHANNEL_CLOSED: "后台连接已中断",
+  };
+  const last = result.report?.steps?.at(-1);
+  renderCaptionTrace("字幕获取记录", result.report, true);
+  showError(titles[result.error] || "字幕获取未完成",
+    result.message && last?.text?.endsWith(result.message) ? "请按上方提示处理后重试。" : result.message || "请稍后重试。");
+  pendingOffer = result.offer || null;
+  const review = document.getElementById("reviewCharge");
+  review.hidden = !pendingOffer;
+  if (pendingOffer) review.textContent = "查看付费转录 · 约 " + pendingOffer.credits + " 积分";
+  const retry = document.getElementById("errorBtn");
+  retry.textContent = result.resume ? "继续查询任务" : "重新查找字幕";
+  document.getElementById("retryCost").hidden = result.resume || !result.report?.hasKey ||
+    result.report.provider === "native" || result.error === "UNKNOWN_SUBMISSION";
+  errorAction = () => {
+    if (result.resume) {
+      if (captionRun) requestCaptions(captionRun, "pollTranscript");
+    } else {
+      cancelCaptionRun();
+      checkCurrentTab();
+    }
+  };
+}
+
+function setupChargeDialog() {
+  const dialog = document.getElementById("chargeDialog");
+  const confirm = document.getElementById("confirmCharge");
+  document.getElementById("reviewCharge").addEventListener("click", () => {
+    const offer = pendingOffer;
+    if (!offer || offer.videoId !== currentVideoId || offer.tabId !== youtubeTabId) return;
+    document.getElementById("chargeVideo").textContent = [offer.title || currentVideoTitle, offer.videoId].filter(Boolean).join(" · ");
+    document.getElementById("chargeEstimate").textContent = Math.floor(offer.seconds / 60) + " 分 " +
+      (offer.seconds % 60) + " 秒，预计另扣 " + offer.credits + " 积分";
+    confirm.disabled = false;
+    dialog.showModal();
+  });
+  document.getElementById("declineCharge").addEventListener("click", () => dialog.close());
+  confirm.addEventListener("click", () => {
+    const offer = pendingOffer;
+    if (!dialog.open || !offer || !captionRun || offer.videoId !== currentVideoId || offer.tabId !== youtubeTabId) return;
+    confirm.disabled = true;
+    pendingOffer = null;
+    dialog.close();
+    requestCaptions(captionRun, "confirmTranscription", offer.token);
+  });
+}
+
+async function requestCaptions(run, action, token) {
+  if (run !== captionRun || run.busy) return;
+  run.busy = true;
+  showState("loading");
+  if (action === "fetchTranscript") {
+    const content = document.getElementById("contentArea");
+    if (content) content.scrollTop = 0;
+    const only = captionConfig.transcriptProvider === "supadata";
+    renderCaptionTrace("正在获取字幕", null);
+    updateLoading(only ? "正在查询 Supadata" : "正在读取 YouTube 字幕",
+      only ? "仅查询现成字幕，可能扣 1 积分。" : "依次检查字幕地址、播放器和文字记录面板。");
+  } else if (action === "confirmTranscription") {
+    updateLoading("正在提交本次付费转录", "请勿重复提交。");
+  }
+  let result;
+  try {
+    result = await chrome.runtime.sendMessage({ action, videoId: run.videoId, tabId: run.tabId, token });
+    if (!result) throw new Error();
+  } catch {
+    result = { success: false, error: "CHANNEL_CLOSED",
+      message: "请重新打开侧栏。若已确认转录，请先核对任务状态，不要重复提交。" };
+  } finally { run.busy = false; }
+  if (run !== captionRun || currentVideoId !== run.videoId || youtubeTabId !== run.tabId) return;
+  if (result.pending) {
+    if (!run.polls) {
+      updateLoading(result.paid ? "正在转录视频" : "正在提取现成字幕", "任务已提交，关闭后可在同一视频继续查看。");
+      renderCaptionTrace("Supadata 正在处理", result.report, true);
+    }
+    run.polls = (run.polls || 0) + 1;
+    run.timer = setTimeout(() => requestCaptions(run, "pollTranscript"), run.polls < 10 ? 2000 : 5000);
+    return;
+  }
+  run.polls = 0;
+  if (!result.success) {
+    showCaptionFailure(result);
+    return;
+  }
+  currentCaptionReport = result.report;
+  currentTranscriptSource = result.source;
+  currentTranscript = result.transcript;
+  currentTranscriptText = result.transcriptText;
+  currentTranscriptTimestamped = result.transcriptTextTimestamped;
+  currentTranscriptLanguage = result.language || null;
+  showCaptionSource();
+  renderTranscript();
+  showState("results");
+  restorePendingTranscriptViewState(run.videoId);
+  loadNotes(run.videoId);
+  setupExplainFeature();
+  if (currentTranscriptMode !== "original") translateTranscript();
+  await saveToCache(run.videoId);
+}
+
 async function startDigest(videoId, videoUrl) {
+  // Chrome emits several events per navigation. Keep the existing request or
+  // decision on screen until the viewer explicitly asks for a fresh lookup.
+  if (captionRun?.videoId === videoId && captionRun.tabId === youtubeTabId) return;
+  cancelCaptionRun();
+  const run = { videoId, tabId: youtubeTabId };
+  captionRun = run;
+
   // Check if we already have this video loaded in memory
   if (videoId === currentVideoId && (currentAnalysis || currentTranscript?.length)) {
+    if (currentTranscript?.length) showCaptionSource(true);
     showState("results");
     return;
   }
@@ -584,10 +770,14 @@ async function startDigest(videoId, videoUrl) {
     transcriptScrollObserver = null;
     resetTranscriptSearch();
     lastTranscriptScrollTop = 0;
-    pendingTranscriptViewState = await loadTranscriptViewState(videoId);
+    const viewState = await loadTranscriptViewState(videoId);
+    if (run !== captionRun) return;
+    pendingTranscriptViewState = viewState;
     // New videos default to Chinese. An explicit choice is restored for a
     // returning video, including Original when translation is not wanted.
-    currentTranscriptMode = await loadDisplayLanguageMode(videoId);
+    const languageMode = await loadDisplayLanguageMode(videoId);
+    if (run !== captionRun) return;
+    currentTranscriptMode = languageMode;
     document
       .getElementById("contentArea")
       ?.classList.toggle(
@@ -598,7 +788,10 @@ async function startDigest(videoId, videoUrl) {
 
   // Check cache for this video
   const cached = await loadFromCache(videoId);
+  if (run !== captionRun) return;
   if (cached) {
+    currentCaptionReport = cached.captionReport || null;
+    currentTranscriptSource = cached.transcriptSource || null;
     debugLog("Loading from cache:", videoId);
     currentVideoId = videoId;
     currentVideoUrl = videoUrl;
@@ -628,6 +821,7 @@ async function startDigest(videoId, videoUrl) {
       videoInfo.style.display = "block";
     }
 
+    showCaptionSource(true);
     // Always render transcript first
     renderTranscript();
 
@@ -666,54 +860,9 @@ async function startDigest(videoId, videoUrl) {
     videoInfo.style.display = "block";
   }
 
-  showState("loading");
-  updateLoading("Fetching transcript", "");
-
-  const transcriptResult = await chrome.runtime.sendMessage({
-    action: "fetchTranscript",
-    videoId: videoId,
-    tabId: youtubeTabId,
-  });
-
-  if (currentVideoId !== videoId) return;
-  if (!transcriptResult.success) {
-    if (transcriptResult.error === "NO_SUPADATA_KEY") {
-      showError(
-        "API key missing",
-        "Add your Supadata API key in YouTube Digest Settings.",
-      );
-      return;
-    }
-    showError(
-      "No transcript found",
-      transcriptResult.message || transcriptResult.error,
-    );
-    return;
-  }
-
-  currentTranscript = transcriptResult.transcript;
-  currentTranscriptText = transcriptResult.transcriptText;
-  currentTranscriptTimestamped = transcriptResult.transcriptTextTimestamped;
-  currentTranscriptLanguage = transcriptResult.language || null;
-
-  // Render transcript immediately (no LLM needed)
-  renderTranscript();
-  showState("results");
-  document.getElementById("tabsNav").style.display = "flex";
-  restorePendingTranscriptViewState(videoId);
-
-  // Load notes for this video
-  loadNotes(videoId);
-
-  // Setup explain feature for text selection
-  setupExplainFeature();
-  if (currentTranscriptMode !== "original") translateTranscript();
-
-  // Save transcript to cache (without analysis)
-  await saveToCache(videoId);
-
-  // DON'T run LLM analysis automatically - wait for user to click Overview tab
-  // This saves tokens when user just wants to see the transcript
+  currentCaptionReport = null;
+  currentTranscriptSource = null;
+  await requestCaptions(run, "fetchTranscript");
 }
 
 // ============================================================
@@ -1386,6 +1535,11 @@ function exportTranscript() {
 // ============================================================
 
 function showState(state) {
+  if (state === "welcome") {
+    cancelCaptionRun();
+    const trace = document.getElementById("captionTrace");
+    if (trace) trace.hidden = true;
+  }
   document.getElementById("welcomeState").style.display =
     state === "welcome" ? "flex" : "none";
   document.getElementById("loadingState").style.display =
@@ -1979,6 +2133,8 @@ async function saveToCache(videoId) {
       transcriptTimestamped: currentTranscriptTimestamped,
       transcriptLanguage: currentTranscriptLanguage,
       transcriptSourcePolicy: TRANSCRIPT_SOURCE_POLICY_VERSION,
+      transcriptSource: currentTranscriptSource,
+      captionReport: currentCaptionReport,
       videoTitle: currentVideoTitle,
       channelName: currentChannelName,
       paragraphCache: paragraphCacheForVideo,
@@ -2053,7 +2209,7 @@ async function loadFromCache(videoId) {
     const result = await chrome.storage.local.get(`digest_${videoId}`);
     const cached = result[`digest_${videoId}`];
 
-    if (!cached) return null;
+    if (!Array.isArray(cached?.transcript) || !cached.transcript.length) return null;
 
     // Earlier versions preferred English even when Chinese captions existed.
     // Refetch once under the new policy, without clearing saved notes/settings.

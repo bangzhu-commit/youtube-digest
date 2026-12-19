@@ -151,14 +151,14 @@ function loadBackgroundHelpers({
   sandbox.readNativeTranscript = () => {};
   sandbox.chrome.tabs.get = async () => ({ url: "https://www.youtube.com/watch?v=ydTeb_I0b94" });
   sandbox.chrome.scripting = { executeScript: async () => [{ result: { success: true, source: "youtube-captions", transcript: [{ text: "Caption", start: 0 }], transcriptText: "Caption" } }] };
-  vm.runInNewContext(read("background.js"), sandbox);
+  vm.runInNewContext(read("supadata.js") + "\n" + read("background.js"), sandbox);
   return sandbox.__YTD_TRANSLATION_TESTING__;
 }
 
 test("native mode retrieves subtitles without sending keys or charging Supadata", async () => {
   let calls = 0;
   const background = loadBackgroundHelpers({
-    settings: { provider: "openrouter", transcriptProvider: "native", aiApiKey: "", supadataApiKey: "optional-key" },
+    settings: { provider: "openrouter", transcriptProvider: "native", transcriptPolicyVersion: 2, aiApiKey: "", supadataApiKey: "optional-key" },
     fetchImpl: async () => { calls++; throw new Error("Paid API must not run"); },
   });
   const result = await background.handleFetchTranscript("ydTeb_I0b94", 17);

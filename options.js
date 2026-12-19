@@ -21,14 +21,14 @@ const YTD_OPTIONS = (() => {
       translationQualityHelp: "Reviewed mode adapts baoyu-translate's context, terminology and accuracy checks for subtitles. Each batch uses two model calls, takes longer and costs more. Quick mode uses one call. Translation caches are separate.",
       modelHelp: "Enter the exact ID from the selected service. Use a text chat model supporting JSON output. No model calls occur when saving.",
       aiKeyLabel: "AI API key (optional for transcript reading)", providerKeysLink: "Open provider key settings",
-      transcriptModeLabel: "Subtitle source", nativeOnly: "YouTube page (no API key)",
-      nativeFallback: "YouTube first, then Supadata (uses credits)", supadataOnly: "Supadata only (uses credits)",
-      nativeHelp: "Reads captions or opens YouTube's own transcript panel. No speech transcription. Direct reading may fail after YouTube changes.",
+      transcriptModeLabel: "Subtitle source", nativeOnly: "YouTube only (free)",
+      nativeFallback: "YouTube first, then Supadata (default)", supadataOnly: "Supadata only (uses credits)",
+      nativeHelp: "By default, Digest tries YouTube captions and the transcript panel first. If both fail, it uses your saved Supadata key to look up existing captions. Without a key, it stops after YouTube.",
       lede:
         "YouTube captions need no API key. Text processing supports local Codex subscription sign-in, OpenRouter, 302.ai and DeepSeek. Existing provider choices are preserved.",
       transcriptProvider: "Transcript provider",
-      supadataApiKeyLabel: "Supadata API key (optional)",
-      supadataHelp: "Used only if a Supadata mode is selected. Requests consume Supadata credits. ",
+      supadataApiKeyLabel: "Supadata API key",
+      supadataHelp: "Each Supadata lookup may cost 1 credit even if no captions are found. Audio transcription costs about 2 credits per minute. Digest asks for confirmation for each video before starting it. ",
       supadataLink: "Create a Supadata account and key",
       supadataHelpSuffix:
         ". Supadata generates the key during onboarding.",
@@ -73,7 +73,8 @@ const YTD_OPTIONS = (() => {
       migrationWarning:
         "Custom provider settings were removed safely. Your Supadata key was kept, but the AI key was cleared. Enter a DeepSeek API key to continue.",
       saving: "Saving…",
-      addSupadataKey: "Add a Supadata API key.",
+      addSupadataKey: "Add an API key to use Supadata alone, or choose a YouTube option.",
+      savedWithoutFallback: "Saved. YouTube captions work without a key. Add a Supadata key to enable automatic fallback.",
       addDeepseekKey: "Add a DeepSeek API key.",
       saved: "Saved. Reopen YouTube Digest to use these settings.",
       saveFailed: "Could not save settings. Please try again.",
@@ -107,14 +108,14 @@ const YTD_OPTIONS = (() => {
       translationQualityHelp: "借鉴宝玉翻译的语境、术语和审校规则，适配字幕。精校每批调用模型两次，等待更久、费用更高；快速模式调用一次。两种模式的译文缓存分开保存。",
       modelHelp: "填写所选平台的准确模型 ID，使用支持 JSON 输出的文字聊天模型。保存设置不会调用模型。",
       aiKeyLabel: "模型 API Key（只读字幕可留空）", providerKeysLink: "打开该平台的 Key 管理页面",
-      transcriptModeLabel: "字幕获取方式", nativeOnly: "直接读取 YouTube 页面（无需 Key）",
-      nativeFallback: "优先 YouTube，失败后用 Supadata（消耗额度）", supadataOnly: "仅 Supadata（消耗额度）",
-      nativeHelp: "读取原生字幕，必要时打开 YouTube 的文字记录面板；不做语音转录。YouTube 改版或字幕缺失时可能失败。",
+      transcriptModeLabel: "字幕获取方式", nativeOnly: "仅 YouTube（免费）",
+      nativeFallback: "优先 YouTube，失败后自动用 Supadata（默认）", supadataOnly: "仅 Supadata（消耗积分）",
+      nativeHelp: "默认先读取 YouTube 字幕和文字记录面板。两者都失败时，自动使用已保存的 Supadata 密钥查询现有字幕。未填密钥时只读取 YouTube。",
       lede:
         "YouTube 页面字幕无需 API Key。文字处理支持本机 Codex 订阅登录、OpenRouter、302.ai 和 DeepSeek；已有平台选择会保留。",
       transcriptProvider: "字幕服务",
-      supadataApiKeyLabel: "Supadata API Key（可选备用）",
-      supadataHelp: "仅在选择 Supadata 或自动备用模式时调用，消耗 Supadata 额度。",
+      supadataApiKeyLabel: "Supadata API 密钥",
+      supadataHelp: "Supadata 每次查询现有字幕可能扣 1 积分，即使没找到字幕也可能扣费。音频转录约 2 积分/分钟，每个视频都需你在侧栏单独确认后才会开始转录。",
       supadataLink: "创建 Supadata 账号并获取密钥",
       supadataHelpSuffix: "。Supadata 会在引导流程中生成密钥。",
       aiProvider: "AI 服务",
@@ -157,7 +158,8 @@ const YTD_OPTIONS = (() => {
       migrationWarning:
         "已安全移除自定义服务设置。Supadata 密钥已保留，AI 密钥已清除。请输入 DeepSeek API 密钥以继续使用。",
       saving: "正在保存…",
-      addSupadataKey: "请添加 Supadata API 密钥。",
+      addSupadataKey: "选择「仅 Supadata」需要 API 密钥。请填写密钥或改选 YouTube。",
+      savedWithoutFallback: "已保存。暂时只读取 YouTube，填入密钥后才能自动切换到 Supadata。",
       addDeepseekKey: "请添加 DeepSeek API 密钥。",
       saved: "已保存。请重新打开 YouTube Digest 以使用这些设置。",
       saveFailed: "无法保存设置，请重试。",
@@ -523,12 +525,13 @@ const YTD_OPTIONS = (() => {
         provider: providerInput.value,
         aiModel: aiModelInput.value,
         transcriptProvider: transcriptProviderInput.value,
+        transcriptPolicyVersion: settingsApi.DEFAULTS.transcriptPolicyVersion,
         translationQuality: translationQualityInput.value,
         aiApiKey: aiApiKeyInput.value,
         supadataApiKey: supadataApiKeyInput.value,
       });
 
-      if (settings.transcriptProvider !== "native" && !settings.supadataApiKey) {
+      if (settings.transcriptProvider === "supadata" && !settings.supadataApiKey) {
         setStatus(saveStatus, "addSupadataKey");
         return;
       }
@@ -536,7 +539,8 @@ const YTD_OPTIONS = (() => {
       try {
         profiles[settings.provider] = { aiApiKey: settings.aiApiKey, aiModel: settings.aiModel };
         await storage.set({ [settingsApi.STORAGE_KEY]: settings, [profilesKey]: profiles });
-        setStatus(saveStatus, "saved");
+        const missingFallback = settings.transcriptProvider === "native-fallback" && !settings.supadataApiKey;
+        setStatus(saveStatus, missingFallback ? "savedWithoutFallback" : "saved");
       } catch (_error) {
         setStatus(saveStatus, "saveFailed");
       }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YouTube Digest",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "minimum_chrome_version": "116",
   "description": "Read YouTube transcripts and Xiaoyuzhou podcasts, annotate original passages, and archive podcast notes to Obsidian.",
   "permissions": [
